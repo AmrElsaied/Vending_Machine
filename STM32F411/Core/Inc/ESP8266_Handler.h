@@ -25,6 +25,8 @@
 /* FreeRTOS core */
 #include "FreeRTOS.h"
 #include "task.h"
+/* Broker account. Gitignored -- see mqtt_credentials.h.template. */
+#include "mqtt_credentials.h"
 /******************************************************************************
  *                             Module Config                                  *
  ******************************************************************************/
@@ -46,15 +48,71 @@
 #define MAX_SESSION_ID_SIZE         45   /* UUID format: 8-4-4-4-12 + null terminator */
 
 /* Default WiFi Credentials */
-#define ESP_DEFAULT_SSID            "DEFAULT_SSID"
-#define ESP_DEFAULT_PASSWORD        "DEFAULT_PASS"
+#define ESP_DEFAULT_SSID            "LAPTOP"
+#define ESP_DEFAULT_PASSWORD        "01289878405"
 
 #define ESP_DEFAULT_UNCONFIGURED_SSID            "EMPTY_CONFIG"
 #define ESP_DEFAULT_UNCONFIGURED_PASSWORD        "EMPTY_CONFIG"
 
-/* Default MQTT Broker Settings */
-#define ESP_DEFAULT_MQTT_BROKER     "vpn.silicon-mind.com"
-#define ESP_DEFAULT_MQTT_PORT       1883
+/* Default MQTT Broker Settings
+ *
+ * STAGING -- vmc.silicon-mind.com, supplied by the production team 2026-10-01.
+ * Replaces the earlier "vpn.silicon-mind.com":1883, which relied on a VPN for
+ * transport security; TLS on 8883 replaces that tunnel.
+ *
+ * This is a DNS NAME, not an IP literal, and that distinction reaches further
+ * than it looks:
+ *
+ *   - The ESP-01 resolves it. ATS_TcpOpen() passes the string straight into
+ *     AT+CIPSTART="TCP","<host>",<port>, so no resolver is needed on the STM32,
+ *     but a broken DNS server now fails the connection where a literal could
+ *     not. AT+CIPSTART also takes longer: budget for resolution inside
+ *     MQTT_SVC_CMD_TIMEOUT_MS.
+ *
+ *   - Certificate identity must be checked against dNSName SANs, not
+ *     iPAddress SANs. MQTT_TRANSPORT_TlsCb() picks the matching wolfSSL API
+ *     from the address itself -- see host_is_ipv4_literal() there. The two
+ *     APIs are not interchangeable.
+ *
+ *   - SNI is sent for a name and omitted for a literal, per RFC 6066.
+ *
+ * ESP_LAB_MQTT_BROKER is kept because the lab rig is still the only place the
+ * negative tests (wrong CA, name outside the SAN, expired certificate) can be
+ * run -- those need a CA whose private key we hold. 192.168.137.1 is the fixed
+ * address Windows Mobile Hotspot assigns to the host, and the lab broker
+ * certificate also covers 192.168.1.103 and 192.168.1.102.
+ */
+#define ESP_DEFAULT_MQTT_BROKER     "192.168.210.150"
+
+/* The address the TCP connection is opened to, which is NOT always the name
+ * the certificate is checked against.
+ *
+ * Splitting the two is what lets the bench test exercise the production code
+ * path. The mock broker runs on the laptop at 192.168.137.1 and its
+ * certificate carries vmc.silicon-mind.com as a dNSName SAN, so the firmware
+ * dials the IP but still takes wolfSSL_check_domain_name() and still sends
+ * SNI -- the same branch it will take on site. Dialling the IP *and*
+ * verifying the IP would instead exercise wolfSSL_check_ip_address() and skip
+ * SNI entirely, leaving the real path untested until it mattered.
+ *
+ * ON SITE: drop TLS_LAB_CA from the build. The dial address then falls back to
+ * ESP_DEFAULT_MQTT_BROKER and the firmware resolves the name for real. That is
+ * the only change needed. */
+#if defined(TLS_LAB_CA)
+#define ESP_MQTT_DIAL_HOST          "192.168.137.1"
+#else
+#define ESP_MQTT_DIAL_HOST          ESP_DEFAULT_MQTT_BROKER
+#endif
+#define ESP_DEFAULT_MQTT_PORT       8883
+
+/* Lab broker, for TLS negative testing against a CA we control. */
+#define ESP_LAB_MQTT_BROKER         "192.168.137.1"
+
+/* The TLS path uses this, not ESP_DEFAULT_MQTT_PORT -- see stage_tls(). */
+#define ESP_TLS_MQTT_PORT           8883
+
+/* Capacity of ESP_Config_t.mqtt_broker_ip, NUL included. */
+#define ESP_MQTT_BROKER_MAX         64
 
 #define ESP_DEFAULT_CLIENT_ID       "STM32"
 
@@ -70,13 +128,23 @@
 #define MAX_PASS_LEN 64
 
 
-#define MQTT_PACKET_USERNAME 		"84c4def7-87ec-4f7c-9ea0-dda68adeb977"
-#define MQTT_PACKET_PASSWORD 		"UPMEHLsZYPoEcJ7cwG0kmMw4KBL97uvcr1Qg8m7Zx1VCUd0u8jGWazvG6AaXGluS"
+/* MQTT_PACKET_USERNAME / MQTT_PACKET_PASSWORD come from mqtt_credentials.h,
+ * which is gitignored. They used to be literals here, which is why the old
+ * pair is in this repository's history in cleartext and should be treated as
+ * compromised. See mqtt_credentials.h.template if the build cannot find it. */
 #define MQTT_PACKET_KEEPALIVE		60
 
-/* MQTT Topic Strings */
-#define ESP_MQTT_TOPIC_MAIN_SUBSCRIBE   "server-publish/84c4def7-87ec-4f7c-9ea0-dda68adeb977"
-#define ESP_MQTT_TOPIC_MAIN_PUBLISH     "vmc-publish/84c4def7-87ec-4f7c-9ea0-dda68adeb977"
+/* MQTT Topic Strings
+ *
+ * These now carry the SAME account UUID as MQTT_PACKET_USERNAME. The earlier
+ * pair did not -- topics held 84c4def7-... while the account had moved on --
+ * and that mismatch is exactly what the mock broker's ACL now checks for. If
+ * the two ever drift apart again, mosquitto DENIES the publish and tells the
+ * client nothing: the session stays up, the logs look healthy, and no message
+ * is delivered.
+ */
+#define ESP_MQTT_TOPIC_MAIN_SUBSCRIBE   "server-publish/0797ac60-d2d8-44e7-b471-a8efd7cb107c"
+#define ESP_MQTT_TOPIC_MAIN_PUBLISH     "vmc-publish/0797ac60-d2d8-44e7-b471-a8efd7cb107c"
 /******************************************************************************
  *                          Type Definitions                                  *
  ******************************************************************************/
@@ -137,11 +205,18 @@ typedef struct {
 typedef struct {
     char wifi_ssid[32];              /* WiFi network SSID */
     char wifi_password[64];          /* WiFi network password */
-    char mqtt_broker_ip[32];         /* MQTT broker IP address */
+    /* Broker hostname or IPv4 literal. Was 32 bytes: a 52-character tunnel
+     * name on 2026-10-07 was silently truncated with no NUL, so the TLS
+     * identity check read on into mqtt_client_id and verified a garbled name.
+     * The _Static_assert after this struct now fails the build instead. */
+    char mqtt_broker_ip[ESP_MQTT_BROKER_MAX];
     uint16_t mqtt_broker_port;       /* MQTT broker port */
     char mqtt_client_id[16];         /* MQTT client identifier */
     UART_HandleTypeDef *esp_uart;    /* ESP8266 UART handle pointer */
 } ESP_Config_t;
+
+_Static_assert(sizeof(ESP_DEFAULT_MQTT_BROKER) <= ESP_MQTT_BROKER_MAX,
+               "ESP_DEFAULT_MQTT_BROKER does not fit ESP_Config_t.mqtt_broker_ip");
 
 /**
  * @brief MQTT message callback function type
@@ -219,6 +294,27 @@ ESP_Config_t* ESP_GetConfig(void);
  * @note Complete initialization including WiFi and MQTT connection
  */
 void ESP_Init(void);
+
+/**
+ * @brief Load Wi-Fi credentials from flash, running SoftAP provisioning if unset
+ *
+ * @details Call this once at startup, before any other use of the ESP UART.
+ *          If flash holds ESP_DEFAULT_UNCONFIGURED_SSID -- what the
+ *          factory-reset long press writes -- the module is put into SoftAP
+ *          mode ("ESP_WIFI" at 192.168.10.1, HTTP server on port 80) and waits
+ *          for a browser to post new credentials. Those are saved to flash and
+ *          the CPU resets, so in that case this call does not return.
+ *
+ *          Otherwise it fills esp_config from flash and returns.
+ *
+ * @note ESP_Init() calls this itself; the TLS build calls it directly from
+ *       main() instead, because ESP_Init() also starts the AT-command MQTT
+ *       client which cannot coexist with esp_at_stream.
+ *
+ * @warning Must run BEFORE ATS_Init(). This path drives USART2 with blocking
+ *       HAL_UART_Receive and would collide with the circular DMA otherwise.
+ */
+void ESP_ProvisionWiFi(void);
 
 /**
  * @brief Restore ESP8266 module to factory settings

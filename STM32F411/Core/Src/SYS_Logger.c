@@ -371,8 +371,8 @@ static void SYS_HandleCriticalErrorAction(Error_code_t error_code) {
                 while(1){ // Halt if still failing
                     BUTTON_PollPreScheduler();  /* Allow factory reset via long press */
                     LED_Toggle(LED_CHANNEL_DIAG);
-                    HAL_Delay(500);
-                    // Timer to retry WiFi connection every 30 seconds
+                    // HAL_Delay(500);
+                    // Timer to retry WiFi connection every 5 seconds
                     static uint32_t wifi_retry_timer = 0;
                     if (HAL_GetTick() - wifi_retry_timer >= 30000) {
                         wifi_retry_timer = HAL_GetTick();
@@ -421,6 +421,15 @@ static void SYS_HandleCriticalErrorAction(Error_code_t error_code) {
             }
             break;
         case ESP_SERVER_ERROR_LOSE_CONNECTION:
+#if defined(TLS_MQTT_INTEGRATION)
+            /* mqtt_service owns reconnection in this build: it tears the TLS
+             * session down and retries with exponential backoff, from the task
+             * that owns the transport. Calling ESP_Init() here would seize
+             * USART2 from the DMA, spin forever in a loop that waits on
+             * ESP_STATUS_MQTT_CONNECTED -- a flag the TLS path never sets --
+             * and take the MDB tasks down with it. Flag it and return. */
+            LED_On(LED_CHANNEL_DIAG);
+#else
             while(1){ // Halt if still failing
                 LED_Toggle(LED_CHANNEL_DIAG);
                 HAL_Delay(500);
@@ -435,6 +444,7 @@ static void SYS_HandleCriticalErrorAction(Error_code_t error_code) {
                     }
                 }
             }
+#endif
             break;
         case ESP_INTERNAL_COMM_ERROR:
             // Attempt to reinitialize ESP internal communication

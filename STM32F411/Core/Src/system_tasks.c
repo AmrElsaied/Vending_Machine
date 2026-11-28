@@ -21,11 +21,27 @@
 #include <string.h>
 #include "SYS_Logger.h"
 #include "Periodic_Task_Manager.h"
+#if defined(TLS_MQTT_INTEGRATION)
+#include "mqtt_service.h"
+#endif
 
 /******************************************************************************
  *                             Module Config                                  *
  ******************************************************************************/
 #define ESP_PUBLISH_QUEUE_SIZE          (10)        /* Max pending publish requests */
+
+#if defined(TLS_MQTT_INTEGRATION)
+/* How often espCommunicationTask drives the TLS session.
+ *
+ * This replaced a 40-second blocking queue wait, and the difference matters:
+ * in AT pull mode nothing arrives until the STM32 asks for it, and TLS 1.3
+ * sends records unprompted (NewSessionTicket after the handshake, KeyUpdate
+ * later) alongside MQTT PINGRESP. Left unread for 40 s at a time those pile up
+ * in the module's buffer and eventually stall the record stream -- a failure
+ * that only shows after minutes to hours of uptime, which is the worst kind to
+ * find in the field. */
+#define ESP_TLS_POLL_INTERVAL_MS        (250U)
+#endif
 
 /******************************************************************************
  *                            Private Macros                                  *
@@ -104,10 +120,17 @@ void System_TaskCreate(void)
         ESP_LOG_CRITICAL_ERROR(SYSTASK_ERROR_TASK_CREATION_FAILED, configMAX_PRIORITIES-2, NO_CONTEXT_PRESENT);
     }
 
+    /* 2048 words (8 KB), raised from 600. This task owns the TLS session, and
+     * wolfSSL's ECC path is far deeper than anything else in this firmware --
+     * sp_256_ecc_mulmod_fast_8 alone takes ~4 KB in a single frame, which the
+     * old 2400-byte stack could not have survived. The handshake only ran
+     * before because the bring-up harness executed on the main stack, ahead of
+     * the scheduler. Verify with uxTaskGetStackHighWaterMark after a
+     * handshake rather than trusting this number. */
     xTaskCreate(
         espCommunicationTask,
         "espCommunicationTask",
-        600,                                                       /* Increased stack for combined functionality */
+        2048,                                                      /* stack size in WORDS -- see note above */
         NULL,
         configMAX_PRIORITIES-4,
         &espCommunicationTaskHandle);       				        /* return handle                   */
@@ -284,32 +307,132 @@ static void mdbCMDProcessTask(void *argument)
  * @warning Ensure ESP_Publish and PingREQ functions are non-blocking or have
  *          appropriate timeouts to prevent blocking other operations.
  */
+#if defined(TLS_MQTT_INTEGRATION)
+
+/**
+ * @brief Inbound sink for the TLS MQTT service
+ *
+ * @details Copies into the existing global buffers and wakes
+ *          espMqttProcessTask, which is exactly what ESP_UART_RxCallback did
+ *          on the AT path. Keeping that split means the command handlers run
+ *          at their old priority in their own task, and the TLS loop stays
+ *          free to keep draining the socket.
+ *
+ * @note Runs in espCommunicationTask context, inside MQTT_SVC_Poll().
+ */
+static void tls_mqtt_message_sink(const char *topic, const char *message)
+{
+    if ((topic == NULL) || (message == NULL)) {
+        return;
+    }
+
+    (void)safe_string_copy(g_mqtt_topic,   topic,   MAX_TOPIC_BUFFER_SIZE);
+    (void)safe_string_copy(g_mqtt_message, message, MAX_MESSAGE_BUFFER_SIZE);
+
+    if (espMqttProcessTaskHandle != NULL) {
+        (void)xTaskNotifyGive(espMqttProcessTaskHandle);
+    }
+}
+
+static void espCommunicationTask(void *argument)
+{
+    ESP_PublishRequest_t publishRequest;
+    const TickType_t     xPollInterval = pdMS_TO_TICKS(ESP_TLS_POLL_INTERVAL_MS);
+    bool                 reported      = false;
+
+    (void)argument;
+
+    MQTT_SVC_SetMessageHandler(tls_mqtt_message_sink);
+    (void)MQTT_SVC_Init();
+
+    for (;;)
+    {
+        /* Drive the connection. Handles the handshake, the keep-alive ping,
+         * reconnection with backoff, and draining inbound records. */
+        MQTT_SVC_Poll();
+
+        if (MQTT_SVC_IsOnline())
+        {
+            /* Non-blocking drain. A blocking receive here would defeat the
+             * whole point of the short poll interval. */
+            while (xQueueReceive(espPublishQueue, &publishRequest, 0) == pdPASS)
+            {
+                if (!MQTT_SVC_Publish(publishRequest.topic,
+                                      publishRequest.message,
+                                      publishRequest.qos))
+                {
+                    /* The session just dropped. This message is lost -- same
+                     * best-effort semantics the AT path had -- and anything
+                     * still queued stays queued for the next connection. */
+                    break;
+                }
+            }
+
+            /* One-shot: the number that says whether the 8 KB stack was the
+             * right call. Printed after the first successful session, when the
+             * ECC path has actually run. */
+            if (!reported)
+            {
+                /* Blocking transmit -- NOT SYS_LogInfo(). SYS_LogInfo hands its
+                 * buffer to HAL_UART_Transmit_IT on USART6, and this build has
+                 * no USART6_IRQHandler, so that transfer never completes:
+                 * huart6 stays BUSY_TX forever and every later blocking log
+                 * call returns HAL_BUSY without sending a byte. The firmware
+                 * keeps running with a dead log. This exact line did that on
+                 * 2026-10-06, the moment the first session came up, which is
+                 * why the inbound [RX] trace never appeared and why this report
+                 * itself was never once seen. */
+                extern UART_HandleTypeDef huart6;
+                char line[64];
+                int  n = snprintf(line, sizeof(line),
+                                  "[INFO] TLS task stack: %lu of 2048 words unused\r\n",
+                                  (unsigned long)uxTaskGetStackHighWaterMark(NULL));
+
+                if (n > 0) {
+                    if (n >= (int)sizeof(line)) {
+                        n = (int)sizeof(line) - 1;
+                    }
+                    (void)HAL_UART_Transmit(&huart6, (uint8_t *)line,
+                                            (uint16_t)n, 1000U);
+                }
+                reported = true;
+            }
+        }
+
+        vTaskDelay(xPollInterval);
+    }
+}
+
+#else   /* legacy AT-command MQTT path */
+
 static void espCommunicationTask(void *argument)
 {
     ESP_PublishRequest_t publishRequest;
     const TickType_t xTimeout = pdMS_TO_TICKS(ESP_PING_TIMEOUT_MS); /* 40 seconds */
-    
+
     for (;;)
     {
         /* Wait for publish request or timeout after 40 seconds */
         if (xQueueReceive(espPublishQueue, &publishRequest, xTimeout) == pdPASS)
         {
-            
+
             /* Call ESP publish function */
             ESP_Publish(publishRequest.topic, publishRequest.message, publishRequest.qos);
-            
+
         }
         else
         {
             /* Timeout occurred - no publish requests for 40 seconds */
             PingREQ();
-            
+
         }
-        
+
         /* Optional: Yield to other tasks */
         taskYIELD();
     }
 }
+
+#endif  /* TLS_MQTT_INTEGRATION */
 
 /**
  * @brief ESP MQTT message processing task
@@ -336,7 +459,7 @@ static void espMqttProcessTask(void *argument)
         ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
         
         /* Process the MQTT message using global buffers */
-        ESP_ProcessMQTTMessage(g_mqtt_topic, g_mqtt_message+2);
+        ESP_ProcessMQTTMessage(g_mqtt_topic, g_mqtt_message);
         
         /* Clear message buffers after processing */
         ResetMessageBuffer();

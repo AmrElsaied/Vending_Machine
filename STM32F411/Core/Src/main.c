@@ -30,6 +30,9 @@
 #include "Flash_Driver.h"
 #include "Periodic_Task_Manager.h"
 #include "LED_Controller.h"
+#include "crypto_selftest.h"
+#include "esp_at_test.h"
+#include "mqtt_tls_test.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -106,9 +109,17 @@ void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
     {
         MDB_UART_RxCallback(huart);
     }
+#if !defined(TLS_MQTT_INTEGRATION)
     else if (esp_config.esp_uart != NULL && huart->Instance == esp_config.esp_uart->Instance) {
         ESP_UART_RxCallback(huart);
     }
+#endif
+    /* In the TLS build esp_at_stream owns USART2 through a circular DMA and
+     * decodes the byte stream itself. Routing the same UART into the legacy
+     * interrupt receiver would have two consumers on one peripheral. This used
+     * to be inert only because esp_config.esp_uart stayed NULL -- until
+     * ESP_ProvisionWiFi() started setting it. Compiled out rather than left to
+     * depend on a pointer that something else may fill in. */
 }
 
 void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin)
@@ -156,8 +167,70 @@ int main(void)
   LED_CONTROLLER_Init(); /* Initialize LED controller */
   SYS_InitLogger();   /* Initialize system logger */
   LED_On(LED_CHANNEL_PWR); /* Indicate power on */
+#ifdef TLS_RUN_CRYPTO_SELFTEST
+  /* Milestone M1.5: prove software crypto is correct and fast enough on this
+   * part before any of it is wired to the network. Runs ahead of ESP_Init()
+   * deliberately -- ESP_Init() can block for ~20 s, or forever in
+   * provisioning mode, and we want these results either way.
+   * Results appear on USART6 @ 115200. */
+  (void)CRYPTO_SELFTEST_Run();
+#endif
+#if defined(TLS_AT_STREAM_BRINGUP) || defined(TLS_MQTT_BRINGUP)
+  /* Milestones M2 and M3. These harnesses OWN USART2 -- the legacy ESP_Init()
+   * path drives the same UART with HAL_UART_Receive_IT, so they cannot both
+   * run. Remove both build symbols to get the normal firmware back.
+   * Results appear on USART6 @ 115200. */
+  {
+    bool net_up = false;
+
+#ifdef TLS_AT_STREAM_BRINGUP
+    /* M2: prove the DMA/demux transport carries plaintext MQTT first. Running
+     * this before TLS is what makes an M3 failure interpretable -- it rules
+     * out the radio, the wiring and the broker in one step. It also leaves the
+     * stream initialised and the Wi-Fi joined for M3 to reuse. */
+    (void)ESP_AT_TEST_Run();
+    net_up = ESP_AT_TEST_NetworkReady();
+#endif
+
+#ifdef TLS_MQTT_BRINGUP
+    /* M3: the real stack -- wolfMQTT over wolfSSL over the same transport. */
+    (void)MQTT_TLS_TEST_Run(net_up);
+#else
+    (void)net_up;
+#endif
+  }
+  while (1) { }       /* bring-up build ends here; nothing else is validated */
+#elif defined(TLS_MQTT_INTEGRATION)
+  /* Wi-Fi credentials first, and before ATS_Init() inside MQTT_SVC_Init().
+   *
+   * This loads the SSID and password the installer provisioned into flash. If
+   * the factory-reset button was long-pressed, flash holds EMPTY_CONFIG and
+   * this call does not return: it brings up the "ESP_WIFI" SoftAP, serves the
+   * credential form, writes the answer to flash and resets.
+   *
+   * Ordering is the whole point. ESP_AP_Mode() and ESP_WaitForCredentials()
+   * talk to USART2 with blocking HAL_UART_Receive, while esp_at_stream drives
+   * the same UART with a circular DMA. They never overlap only because this
+   * runs first and always ends in a reset. */
+  ESP_ProvisionWiFi();
+
+  /* Full firmware with MQTT carried over TLS.
+   *
+   * ESP_Init() is deliberately NOT called. It drives the AT-command MQTT
+   * client and owns USART2 through HAL_UART_Receive_IT, and esp_at_stream now
+   * owns that UART with a circular DMA. Both running would corrupt each
+   * other's reads. The connection is brought up instead by MQTT_SVC_Init() /
+   * MQTT_SVC_Poll() from espCommunicationTask, after the scheduler starts --
+   * which is also what gives the TLS handshake a stack deep enough for the
+   * ECC path.
+   *
+   * MDB is untouched: it is on USART1, interrupt-driven, and its tasks run
+   * above the ESP tasks. */
+  MDB_BusInit();      /* Initialize MDB bus */
+#else
   ESP_Init();         /* Initialize ESP8266 module */
   MDB_BusInit();      /* Initialize MDB bus */
+#endif
   /* USER CODE END 2 */
 
   /* Init scheduler */

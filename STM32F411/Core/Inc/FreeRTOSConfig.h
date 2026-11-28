@@ -64,11 +64,27 @@
 #define configSUPPORT_DYNAMIC_ALLOCATION         1
 #define configUSE_IDLE_HOOK                      0
 #define configUSE_TICK_HOOK                      0
+/* Stack overflow detection. Was absent (= 0) before TLS, which meant an
+ * overflow corrupted whatever sat next to the stack and surfaced later as an
+ * unrelated fault. wolfSSL's frames are an order of magnitude deeper than
+ * anything else in this firmware, so blind operation is no longer acceptable.
+ *
+ * Method 2 checks a 20-byte pattern at every context switch, including the MDB
+ * tasks'. That costs on the order of a microsecond against MDB's millisecond
+ * timing budget -- measurable in principle, irrelevant in practice, and worth
+ * far more than it costs. */
+#define configCHECK_FOR_STACK_OVERFLOW           2
+/* Same reasoning: a failed pvPortMalloc used to return NULL silently. */
+#define configUSE_MALLOC_FAILED_HOOK             1
 #define configCPU_CLOCK_HZ                       ( SystemCoreClock )
 #define configTICK_RATE_HZ                       ((TickType_t)1000)
 #define configMAX_PRIORITIES                     ( 56 )
 #define configMINIMAL_STACK_SIZE                 ((uint16_t)128)
-#define configTOTAL_HEAP_SIZE                    ((size_t)15360)
+/* Raised from 15360 for TLS. wolfSSL's ECC path needs 6-8 KB of stack in one
+ * frame (sp_256_ecc_mulmod_fast_8 alone is ~4 KB), so the task that owns the
+ * TLS session was given 2048 words -- 6 KB more than it used to have, all of
+ * it drawn from this heap. RAM headroom was ~49 KB before this change. */
+#define configTOTAL_HEAP_SIZE                    ((size_t)24576)
 #define configMAX_TASK_NAME_LEN                  ( 16 )
 #define configUSE_TRACE_FACILITY                 1
 #define configUSE_16_BIT_TICKS                   0

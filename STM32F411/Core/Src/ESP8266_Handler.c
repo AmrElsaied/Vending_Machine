@@ -18,6 +18,7 @@
 #include "ESP8266_Handler.h"
 #include <string.h>
 #include <stdio.h>
+#include <stdarg.h>      /* ESP_ProvisionLog */
 #include "MDB_Handler.h"
 #include "Flash_Driver.h"
 #include "LED_Controller.h"
@@ -45,6 +46,48 @@
  ******************************************************************************/
 static void esp_drain_rx_buffer(void);
 
+/*-----------------------------------------------------------------------------
+ * Inbound message trace
+ *
+ * The receive path had no logging whatsoever, which made "the server sent a
+ * command and nothing happened" impossible to diagnose: a message that never
+ * arrived, one that arrived under an unmatched keyword, and one that arrived
+ * and failed to parse all looked identical from outside -- silence.
+ *
+ * Blocking HAL_UART_Transmit on purpose, matching ESP_ProvisionLog. This runs
+ * in espMqttProcessTask, not an ISR; handing a stack buffer to an
+ * interrupt-driven transmit is how SYS_Logger goes wrong.
+ *
+ * Set ESP_RX_TRACE to 0 for a release build.
+ *---------------------------------------------------------------------------*/
+#if !defined(ESP_RX_TRACE)
+#define ESP_RX_TRACE 1
+#endif
+
+#if ESP_RX_TRACE
+static void ESP_RxLog(const char *fmt, ...)
+{
+	extern UART_HandleTypeDef huart6;
+	static char buf[192];
+	va_list     args;
+	int         n;
+
+	va_start(args, fmt);
+	n = vsnprintf(buf, sizeof(buf), fmt, args);
+	va_end(args);
+
+	if (n > 0) {
+		if ((size_t)n > sizeof(buf) - 1U) {
+			n = (int)(sizeof(buf) - 1U);
+		}
+		(void)HAL_UART_Transmit(&huart6, (uint8_t *)buf, (uint16_t)n, 1000U);
+	}
+}
+#define ESP_RX_LOG(...)   ESP_RxLog(__VA_ARGS__)
+#else
+#define ESP_RX_LOG(...)   ((void)0)
+#endif
+
 static void handle_vend_request_topic(const char* message);
 static void handle_ping_topic(const char* message);
 static void handle_unknown_topic(const char* message);
@@ -54,6 +97,7 @@ static void LoadWiFiConfig(char* ssid, char* password);
 static void clear_wifi_credentials(void);
 static bool ESP_ParseActivationMessage(const char *message, uint16_t *amount, char *session_id, size_t session_id_size);
 static void handle_mainSubscribeTopic(const char *message);
+
 /******************************************************************************
  *                          Private Variables                                 *
  ******************************************************************************/
@@ -83,7 +127,6 @@ ESP_Config_t esp_config = {
 		.mqtt_client_id = ESP_DEFAULT_CLIENT_ID,
 		.esp_uart = NULL          /* Will be set via ESP_SetConfig() */
 };
-
 
 
 static esp_rx_state_t esp_current_state = ESP_STATE_PARSING_HEADER;
@@ -127,6 +170,121 @@ ESP_Config_t* ESP_GetConfig(void)
 }
 
 /**
+ * @brief Blocking trace for the provisioning path
+ *
+ * @note Goes straight at USART6 rather than through SYS_Logger. This runs
+ *       before the scheduler, and SYS_Logger hands a stack buffer to an
+ *       interrupt-driven transmit that may not have completed before the
+ *       buffer is reused or the CPU is reset.
+ */
+static void ESP_ProvisionLog(const char *fmt, ...)
+{
+	extern UART_HandleTypeDef huart6;
+	static char buf[128];
+	va_list     args;
+	int         n;
+
+	va_start(args, fmt);
+	n = vsnprintf(buf, sizeof(buf), fmt, args);
+	va_end(args);
+
+	if (n > 0) {
+		if ((size_t)n > sizeof(buf) - 1U) {
+			n = (int)(sizeof(buf) - 1U);
+		}
+		(void)HAL_UART_Transmit(&huart6, (uint8_t *)buf, (uint16_t)n, 1000U);
+	}
+}
+
+/**
+ * @brief Load Wi-Fi credentials from flash, running SoftAP provisioning if unset
+ *
+ * @details Split out of ESP_Init() so the TLS build can reach it. ESP_Init()
+ *          drives the AT-command MQTT client and cannot run alongside
+ *          esp_at_stream, but provisioning is independent of MQTT and every
+ *          build needs it.
+ *
+ *          On entry the credentials come from flash. If they read back as
+ *          ESP_DEFAULT_UNCONFIGURED_SSID -- which is what the factory-reset
+ *          long press writes (BUTTON_PeriodicCallback / BUTTON_PollPreScheduler
+ *          in Periodic_Task_Manager.c) -- the module is put into SoftAP mode
+ *          and serves an HTTP form until a browser posts new credentials.
+ *          Those are written to flash and the CPU resets, so the caller never
+ *          sees this path return.
+ *
+ * @note MUST be called before ATS_Init(). ESP_AP_Mode() and
+ *       ESP_WaitForCredentials() drive USART2 with blocking HAL_UART_Receive,
+ *       which would fight the circular DMA that esp_at_stream installs. The two
+ *       never coexist because this path always ends in a system reset -- but
+ *       only if it runs first.
+ *
+ * @warning Also sets esp_config.esp_uart, which arms the ESP branch of
+ *       HAL_UART_RxCpltCallback() in main.c. That branch is compiled out in the
+ *       TLS build for exactly this reason.
+ */
+void ESP_ProvisionWiFi(void)
+{
+	clear_wifi_credentials();
+	LoadWiFiConfig(ESP8266_DefaultConfig.wifi_ssid, ESP8266_DefaultConfig.wifi_password);
+	// Set the configuration with the default configuration
+	ESP_SetConfig(&ESP8266_DefaultConfig);
+
+	/* Trace every step. This runs before the scheduler and before the AT
+	 * transport exists, so a failure here is otherwise completely silent --
+	 * which is exactly how a flash layout bug went unnoticed until the reset
+	 * loop it caused was mistaken for a Wi-Fi problem. */
+	ESP_ProvisionLog("[PROV] flash ssid=\"%s\"\r\n", ESP8266_DefaultConfig.wifi_ssid);
+
+	// Check if WiFi credentials are unconfigured
+	if (strcmp(ESP8266_DefaultConfig.wifi_ssid, ESP_DEFAULT_UNCONFIGURED_SSID) == 0 ||
+		strcmp(ESP8266_DefaultConfig.wifi_password, ESP_DEFAULT_UNCONFIGURED_PASSWORD) == 0) {
+		esp_current_status = ESP_STATUS_CONFIGURING;
+		LED_Off(LED_CHANNEL_COMM); // Indicate waiting for configuration
+		LED_On(LED_CHANNEL_DIAG); // Indicate configuration mode
+
+		ESP_ProvisionLog("[PROV] unconfigured -- starting SoftAP\r\n");
+		ESP_ProvisionLog("[PROV] join \"ESP_WIFI\" / 987654321, then POST\r\n");
+		ESP_ProvisionLog("[PROV]   SSID:PASSWORD  to http://192.168.10.1/\r\n");
+
+		//Start the Access Point mode
+		if (ESP_AP_Mode() != HAL_OK) {
+			ESP_ProvisionLog("[PROV] SoftAP setup FAILED -- check the module\r\n");
+		}
+
+		// Get the SSID and Password from the user via HTTP server
+		clear_wifi_credentials();
+		ESP_WaitForCredentials();
+
+		ESP_ProvisionLog("[PROV] received ssid=\"%s\", saving\r\n",
+		                 ESP8266_DefaultConfig.wifi_ssid);
+
+		// Store the new credentials in flash
+		SaveWiFiConfig(ESP8266_DefaultConfig.wifi_ssid, ESP8266_DefaultConfig.wifi_password);
+
+		/* Read back before resetting. A save that silently fails would send the
+		 * board round this loop forever, and the reboot makes it look like a
+		 * crash rather than a storage problem. */
+		{
+			char check_ssid[MAX_SSID_LEN] = {0};
+			char check_pass[MAX_PASS_LEN] = {0};
+
+			LoadWiFiConfig(check_ssid, check_pass);
+			if (strcmp(check_ssid, ESP8266_DefaultConfig.wifi_ssid) != 0) {
+				ESP_ProvisionLog("[PROV] VERIFY FAILED -- flash holds \"%s\"\r\n",
+				                 check_ssid);
+				ESP_ProvisionLog("[PROV] check FLASH_CONFIG_ADDR does not overlap code\r\n");
+			} else {
+				ESP_ProvisionLog("[PROV] saved OK, resetting\r\n");
+			}
+		}
+
+		//Reset the CPU
+		HAL_NVIC_SystemReset();
+	}
+	/* Credentials are valid and esp_config now holds them. */
+}
+
+/**
  * @brief Initialize ESP8266 module and establish connections
  * @note Complete initialization including WiFi and MQTT connection
  */
@@ -134,27 +292,10 @@ void ESP_Init(void)
 {
 	esp_current_status = ESP_STATUS_UNINITIALIZED;
 	LED_On(LED_CHANNEL_COMM); // Indicate initialization start
-	clear_wifi_credentials();
-	LoadWiFiConfig(ESP8266_DefaultConfig.wifi_ssid, ESP8266_DefaultConfig.wifi_password);
-	// Set the configuration with the default configuration
-	ESP_SetConfig(&ESP8266_DefaultConfig);
-	// Check if WiFi credentials are unconfigured
-	if (strcmp(ESP8266_DefaultConfig.wifi_ssid, ESP_DEFAULT_UNCONFIGURED_SSID) == 0 ||
-		strcmp(ESP8266_DefaultConfig.wifi_password, ESP_DEFAULT_UNCONFIGURED_PASSWORD) == 0) {
-		esp_current_status = ESP_STATUS_CONFIGURING;
-		LED_Off(LED_CHANNEL_COMM); // Indicate waiting for configuration
-		LED_On(LED_CHANNEL_DIAG); // Indicate configuration mode
-		//Start the Access Point mode
-		ESP_AP_Mode();
-		// Get the SSID and Password from the user via HTTP server
-		clear_wifi_credentials();
-		ESP_WaitForCredentials();
-		// Store the new credentials in flash
-		SaveWiFiConfig(ESP8266_DefaultConfig.wifi_ssid, ESP8266_DefaultConfig.wifi_password);
-		//Reset the CPU
-		HAL_NVIC_SystemReset();
-		return;
-	}
+
+	/* Loads from flash, and does not return if provisioning is needed. */
+	ESP_ProvisionWiFi();
+
 	HAL_Delay(2000);
 	// Validate configuration
 	if (esp_config.esp_uart == NULL) {
@@ -1048,28 +1189,56 @@ void ResetMessageBuffer(void) {
 static void handle_vend_request_topic(const char* message)
 {    
 	uint16_t vend_amount = 0;
+
+	ESP_RX_LOG("[RX] ACTIVATION matched, payload \"%s\"\r\n", message);
+
 	/* Parse the activation message: amount and session ID */
     if (!ESP_ParseActivationMessage(message, &vend_amount, g_session_id, sizeof(g_session_id))) {
+        ESP_RX_LOG("[RX] PARSE FAILED -- want ACTIVATION:<amount>:<session-id>\r\n");
         return;
     }
+
+	ESP_RX_LOG("[RX] parsed OK: amount=%u session=\"%s\"\r\n",
+	           (unsigned)vend_amount, g_session_id);
 	// TODO check on the cashless state first
 	// if == ENABLE -> set the vendd request
 	// if != ENABLE -> send failure code
 	balance_setValue = vend_amount;
 	SetVendReq_State(VEND_REQ_STATE_ENABLE);
+
+	ESP_RX_LOG("[RX] vend ARMED: balance_setValue=%u, state=ENABLE\r\n",
+	           (unsigned)balance_setValue);
 }
 static void handle_mainSubscribeTopic(const char *message)
 {
 	/* Find and execute the appropriate handler */
     const mqtt_keyword_handler_t* entry = SubscribeMainTopicKeywordHandlers;
+
+	ESP_RX_LOG("[RX] subscribe topic, %u bytes\r\n", (unsigned)strlen(message));
+
 	while (entry->keyword != NULL) {
 		if (strstr(message, entry->keyword) != NULL) {
 			/* Match found */
-			entry->handler(message);
-			break;
+			if (entry->handler != NULL) {
+				entry->handler(message);
+			} else {
+				/* Table entries may legitimately carry no handler -- "status"
+				 * exists only for publishing. Calling through NULL would hard
+				 * fault, which the original code did unconditionally. */
+				ESP_RX_LOG("[RX] keyword %s matched but has no handler\r\n",
+				           entry->keyword);
+			}
+			return;
 		}
 		entry++;
 	}
+
+	/* The table's terminator carries handle_unknown_keyword, but this loop
+	 * exits on keyword == NULL and so never reaches it: an unrecognised
+	 * message is dropped in silence. The dispatch is left as-is -- changing it
+	 * is a behaviour change -- but it is logged, because "nothing happened" is
+	 * otherwise indistinguishable from "never arrived". */
+	ESP_RX_LOG("[RX] NO KEYWORD MATCH, dropped: \"%s\"\r\n", message);
 }
 /**
  * @brief Handle ping/health check messages
@@ -1241,7 +1410,7 @@ static void LoadWiFiConfig(char *ssid, char *password)
     }
     
     flash_status_t status = FLASH_Read(FLASH_CONFIG_ADDR, buffer, 96);
-	 
+	
     if (status == FLASH_OK) {
 		/* Check if Flash is erased (all 0xFF) */
         if (FLASH_IsErased(FLASH_CONFIG_ADDR, 96)) {

@@ -17,13 +17,31 @@
  *                          Macros & Constants
  ******************************************************************************/
 
-/* STM32F401CC Flash memory layout */
+/* STM32F411CE Flash memory layout (512 KB, sectors 0-7)
+ *
+ *   0..3   16 KB each   0x08000000 - 0x0800FFFF   code
+ *   4      64 KB        0x08010000 - 0x0801FFFF   code
+ *   5     128 KB        0x08020000 - 0x0803FFFF   code
+ *   6     128 KB        0x08040000 - 0x0805FFFF   code
+ *   7     128 KB        0x08060000 - 0x0807FFFF   USER DATA
+ *
+ * The user area was previously 0x08010000 -- sector 4 -- which is inside the
+ * firmware image. Saving credentials erased 64 KB of running code: the MCU
+ * crashed mid-erase, rebooted into a hole, and looped forever with the
+ * credentials never written. The address was inherited from an STM32F401CC
+ * layout and a much smaller build, and stayed benign only while provisioning
+ * was never actually exercised.
+ *
+ * Sector 7 is the last sector and is reserved for data. The linker script
+ * enforces this: FLASH is declared as 384 KB there, so a build that grows into
+ * sector 7 fails to link instead of corrupting itself at run time. Do not
+ * raise one without the other. */
 #define FLASH_BASE_ADDR              0x08000000U      /* Flash base address */
-#define FLASH_USER_START_ADDR        0x08010000U      /* User data area start (64 KB) */
-#define FLASH_USER_END_ADDR          0x0801FFFFU      /* User data area end (128 KB) */
+#define FLASH_USER_START_ADDR        0x08060000U      /* Sector 7 -- data only */
+#define FLASH_USER_END_ADDR          0x0807FFFFU      /* End of flash */
 
 /* Configuration storage offsets */
-#define FLASH_CONFIG_ADDR            0x08010000U      /* WiFi & MQTT config */
+#define FLASH_CONFIG_ADDR            0x08060000U      /* WiFi & MQTT config */
 
 
 /* Operation status codes */

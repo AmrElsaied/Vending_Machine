@@ -42,10 +42,23 @@ _Min_Heap_Size = 0x200; /* required amount of heap */
 _Min_Stack_Size = 0x400; /* required amount of stack */
 
 /* Memories definition */
+/* FLASH is 384K, not the full 512K the part has. The top 128K (sector 7,
+ * 0x08060000-0x0807FFFF) is reserved for persisted data -- the Wi-Fi
+ * credentials written by SaveWiFiConfig(), see FLASH_CONFIG_ADDR in
+ * Flash_Driver.h.
+ *
+ * Declaring the reservation here is what makes it safe. Flash erase works a
+ * whole sector at a time, so if code ever grows into the data sector, saving
+ * credentials erases running firmware -- the MCU crashes mid-erase and reboots
+ * into a hole, forever. Shrinking the region turns that into a link error
+ * ("region FLASH overflowed"), which is noticed immediately and costs nothing.
+ *
+ * If the image genuinely outgrows 384K, move the data sector -- do not simply
+ * raise this number. */
 MEMORY
 {
   RAM    (xrw)    : ORIGIN = 0x20000000,   LENGTH = 128K
-  FLASH    (rx)    : ORIGIN = 0x8000000,   LENGTH = 512K
+  FLASH    (rx)    : ORIGIN = 0x8000000,   LENGTH = 384K
 }
 
 /* Sections */
