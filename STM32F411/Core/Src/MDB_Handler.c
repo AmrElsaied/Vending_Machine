@@ -26,6 +26,10 @@
 #include "SYS_Logger.h"
 /*ESP Header*/
 #include "ESP8266_Handler.h"
+/*Server reply*/
+#include "Server_Reply.h"
+/*Server vend request layer*/
+#include "VendReq_Manager.h"
 /******************************************************************************
  *                             Module Config                                  *
  ******************************************************************************/
@@ -62,7 +66,6 @@ static void MDB_CompleteCommandReception(uint8_t cmd_index);
 static void MDB_RequestAck(uint8_t skip_count, Peripheral_State_t req_state);
 static void MDB_UpdateVendingItemData(uint16_t *RxBuffer);
 static void Set_CurBalance(uint16_t new_balance);
-static void Internal_VendReq_Change(vend_req_state_t state);
 static void MDB_StateChangeHandler(Peripheral_State_t old_state, Peripheral_State_t new_state);
 static void MDB_ChangeState(Peripheral_State_t new_state);
 /******************************************************************************
@@ -102,9 +105,6 @@ const CommandEntry_t command_table[] = {
 
 Vending_Item_Data_t Vending_Item_Data;
 Peripheral_balance_t Peripheral_Balance = {244, 0, 244};
-bool Internal_VendReq_Change_flag = false;
-vend_req_state_t vend_request_current_state = VEND_REQ_STATE_IDLE; /* Current vend request state */
-uint16_t balance_setValue = 0;
 
 /******************************************************************************
  *                          Public Functions                                  *
@@ -275,14 +275,6 @@ void MDB_SendResponseWithModeBit(uint16_t *data, uint8_t dataLength)
     } else {
         ESP_LOG_ERROR(MDB_ERROR_UART_NOT_CONFIGURED,NO_DATA_PRESENT,NO_CONTEXT_PRESENT);
     }
-}
-
-void SetVendReq_State(vend_req_state_t state){
-	vend_request_current_state = state;
-}
-
-vend_req_state_t GetVendReq_State(void){
-	return vend_request_current_state;
 }
 
 
@@ -660,21 +652,22 @@ static void handle_cmd_0x013B(uint16_t *RxBuffer, uint8_t cmd_length) {
     //     Vending_EN = false;
     // }
     
-    if (GetVendReq_State() ==  VEND_REQ_STATE_ENABLE
-        && MDB_StateManager.Cashless_StateHandler == STATE_ENABLED)
+    uint16_t session_amount = 0U;
+    if (MDB_StateManager.Cashless_StateHandler == STATE_ENABLED
+        && VendReq_TryStartSession(&session_amount))
     {
-        char activation_ack_msg[16 + MAX_SESSION_ID_SIZE]; /* "ACTIVATION_ACK:" + session_id + null */
-        snprintf(activation_ack_msg, sizeof(activation_ack_msg), "ACTIVATION_ACK:%s", g_session_id);
-        ESP_RequestPublish(topic_handlers[ESP_TOPIC_MAIN_PUBLISH].topic_pattern, activation_ack_msg, 1);
+        /* New session for the accepted server request (ACTIVATION_ACK already sent).
+         * Clear the previous session's item data so it can never be reported again. */
+        memset(&Vending_Item_Data, 0, sizeof(Vending_Item_Data));
+        Vending_Item_Data.Vend_Item_State = VEND_ITEM_FAILURE;
         MDB_ChangeState(STATE_START_SESSION);
-        Set_CurBalance(balance_setValue);
-        SetVendReq_State(VEND_REQ_STATE_IDLE);
+        Set_CurBalance(session_amount);
     }
-    else if (GetVendReq_State() == VEND_REQ_STATE_DISABLE
-             && MDB_StateManager.Cashless_StateHandler == STATE_SESSION_IDLE)
+    else if (MDB_StateManager.Cashless_StateHandler == STATE_SESSION_IDLE
+             && VendReq_ConsumeCancel())
     {
+        /* Vend finished or selection timeout: ask the VMC to end the session */
         MDB_ChangeState(STATE_CANCEL_SESSION);
-        SetVendReq_State(VEND_REQ_STATE_IDLE);
     }
     else
     {
@@ -1090,6 +1083,8 @@ static void handle_cmd_0x0076(uint16_t *RxBuffer, uint8_t cmd_length) {
                 // Transition to vend request state
                 MDB_UpdateVendingItemData(RxBuffer);
                 Vending_Item_Data.Vend_Item_State = VEND_ITEM_FAILURE;
+                // Stop the selection timeout for the server request
+                VendReq_OnVendRequest();
                 if(Vending_Item_Data.Res_Item_Price_Lbyte > Peripheral_Balance.Cur_balance)
                 {
                     // Not enough balance to vend
@@ -1105,6 +1100,8 @@ static void handle_cmd_0x0076(uint16_t *RxBuffer, uint8_t cmd_length) {
                 VMC_CMDs[cmd_index].CMD_Response[0] = 0x0007;
                 VMC_CMDs[cmd_index].CMD_Response[1] = 0x0107;
                 VMC_CMDs[cmd_index].CMD_Response_Length = 2;
+                // Session ended by the VMC (customer cancel / VMC timeout): report it
+                VendReq_OnSessionComplete();
                 MDB_RequestAck(1, STATE_ENABLED);
                 break;
             default:
@@ -1127,7 +1124,8 @@ static void handle_cmd_0x0076(uint16_t *RxBuffer, uint8_t cmd_length) {
                 // Transition to session idle state
                 MDB_ChangeState(STATE_SESSION_IDLE);
                 Vending_Item_Data.Vend_Item_State = VEND_ITEM_SUCCESS;
-                Internal_VendReq_Change(VEND_REQ_STATE_DISABLE);
+                // Close the session at the next POLL
+                VendReq_RequestCancel(VENDREQ_CANCEL_AFTER_VEND);
                 //Set the balance to be zero after successful vend
                 Set_CurBalance(0);
                 break;
@@ -1149,16 +1147,8 @@ static void handle_cmd_0x0076(uint16_t *RxBuffer, uint8_t cmd_length) {
                 VMC_CMDs[cmd_index].CMD_Response_Length = 2;
                 //Set the balance to be zero after successful vend
                 Set_CurBalance(0);
-                // Prepare item data string for publishing
-                char itemDataStr[16 + MAX_SESSION_ID_SIZE + 48];
-                const char *status = (Vending_Item_Data.Vend_Item_State == VEND_ITEM_SUCCESS) ? "SUCCESS" : "FAILURE";
-                snprintf(itemDataStr, sizeof(itemDataStr), "ORDER_SUMMARY:%d%d:%d:%s:%s",
-                            Vending_Item_Data.Req_Item_ID_Hbyte,
-                            Vending_Item_Data.Req_Item_ID_Lbyte,
-                            Vending_Item_Data.Res_Item_Price_Lbyte,
-                            status,
-                            g_session_id);
-                ESP_RequestPublish(topic_handlers[ESP_TOPIC_MAIN_PUBLISH].topic_pattern, itemDataStr, 1);
+                // Publish the order summary to the server
+                VendReq_OnSessionComplete();
                 MDB_RequestAck(1, STATE_ENABLED);
                 break;
             default:
@@ -1183,28 +1173,6 @@ static void handle_cmd_0x0076(uint16_t *RxBuffer, uint8_t cmd_length) {
         }
 }
 /**
- * @brief Internal function to change the vending request state
- * 
- * @details This function sets a flag indicating that the vending request state
- *          has changed and updates the current vending request state to the
- *          specified value. It is used internally to manage transitions between
- *          different vending request states.
- *
- * @param state The new vending request state to set
- *
- * @note This function sets the Internal_VendReq_Change_flag to true, indicating
- *       that a change has occurred. It then calls SetVendReq_State() to update
- *       the current vending request state.
- *
- * @warning This function is intended for internal use only and should not be
- *          called directly from outside the module.
- */
-static void Internal_VendReq_Change(vend_req_state_t state){
-    Internal_VendReq_Change_flag = true;
-    SetVendReq_State(state);
-}
-
-/**
  * @brief Helper function to safely change state with callback
  */
 static void MDB_ChangeState(Peripheral_State_t new_state)
@@ -1219,13 +1187,13 @@ static void MDB_ChangeState(Peripheral_State_t new_state)
 
 /**
  * @brief MDB state change handler
+ * @note  Called from mdbCMDProcessTask and from mdbRxTask (ACK path).
+ *        Forwards every change to the vend request manager, which arms the
+ *        selection timeout, closes interrupted sessions and sends STATUS:READY.
  */
 static void MDB_StateChangeHandler(Peripheral_State_t old_state, Peripheral_State_t new_state)
 {
-    if (new_state == STATE_ENABLED) {
-        /* Send notification to server (optional) */
-        // ESP_RequestPublish(topic_handlers[ESP_TOPIC_MAIN_PUBLISH].topic_pattern, "SYSTEM:ENABLED", 1);
-    }
+    VendReq_OnMdbStateChange(old_state, new_state);
 }
 /*************************** Private Functions *******************************/
 

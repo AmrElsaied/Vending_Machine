@@ -21,6 +21,7 @@
 #include <string.h>
 #include "SYS_Logger.h"
 #include "Periodic_Task_Manager.h"
+#include "VendReq_Manager.h"
 #if defined(TLS_MQTT_INTEGRATION)
 #include "mqtt_service.h"
 #endif
@@ -29,6 +30,9 @@
  *                             Module Config                                  *
  ******************************************************************************/
 #define ESP_PUBLISH_QUEUE_SIZE          (10)        /* Max pending publish requests */
+#if defined(TLS_MQTT_INTEGRATION)
+#define ESP_INBOUND_QUEUE_SIZE          (3)         /* Max pending inbound MQTT messages */
+#endif
 
 #if defined(TLS_MQTT_INTEGRATION)
 /* How often espCommunicationTask drives the TLS session.
@@ -50,11 +54,21 @@
 /******************************************************************************
  *                         Private Data Types                                 *
  ******************************************************************************/
+#if defined(TLS_MQTT_INTEGRATION)
+/* One inbound MQTT message, copied by value through espInboundQueue */
+typedef struct {
+    char topic[ESP_TASK_MAX_TOPIC_LEN];             /* MQTT topic */
+    char message[MAX_MESSAGE_BUFFER_SIZE];          /* MQTT payload */
+} ESP_InboundMsg_t;
+#endif
 
 /******************************************************************************
  *                          Private Variables                                 *
  ******************************************************************************/
 static QueueHandle_t espPublishQueue = NULL;       /* Queue for publish requests */
+#if defined(TLS_MQTT_INTEGRATION)
+static QueueHandle_t espInboundQueue = NULL;       /* Queue for inbound MQTT messages */
+#endif
 
 /******************************************************************************
  *                           Public Variables                                 *
@@ -92,6 +106,16 @@ void System_TaskCreate(void)
         /* Queue creation failed - handle error */
         ESP_LOG_CRITICAL_ERROR(SYSTASK_ERROR_QUEUE_CREATION_FAILED, NO_DATA_PRESENT, NO_CONTEXT_PRESENT);
     }
+
+#if defined(TLS_MQTT_INTEGRATION)
+    /* Create inbound MQTT message queue (espCommunicationTask -> espMqttProcessTask) */
+    espInboundQueue = xQueueCreate(ESP_INBOUND_QUEUE_SIZE, sizeof(ESP_InboundMsg_t));
+    if (espInboundQueue == NULL) {
+        /* Queue creation failed - handle error */
+        ESP_LOG_CRITICAL_ERROR(SYSTASK_ERROR_QUEUE_CREATION_FAILED, NO_DATA_PRESENT, NO_CONTEXT_PRESENT);
+    }
+#endif
+
     /* Stack size is in WORDS (not bytes) for xTaskCreate.     */
 
     xTaskCreate(
@@ -312,13 +336,17 @@ static void mdbCMDProcessTask(void *argument)
 /**
  * @brief Inbound sink for the TLS MQTT service
  *
- * @details Copies into the existing global buffers and wakes
- *          espMqttProcessTask, which is exactly what ESP_UART_RxCallback did
- *          on the AT path. Keeping that split means the command handlers run
- *          at their old priority in their own task, and the TLS loop stays
- *          free to keep draining the socket.
+ * @details Copies topic and payload into an ESP_InboundMsg_t and posts it to
+ *          espInboundQueue (non-blocking) for espMqttProcessTask. Keeping that
+ *          split means the command handlers run at their old priority in
+ *          their own task, and the TLS loop stays free to keep draining the
+ *          socket. The queue carries each message by value, so a second
+ *          message can never overwrite one that is still being processed.
+ *          If the queue is NULL or full the message is dropped and
+ *          ESP_ERROR_INBOUND_QUEUE_FULL is logged.
  *
  * @note Runs in espCommunicationTask context, inside MQTT_SVC_Poll().
+ *       Never blocks (timeout 0). Does not touch g_mqtt_topic/g_mqtt_message.
  */
 static void tls_mqtt_message_sink(const char *topic, const char *message)
 {
@@ -326,11 +354,13 @@ static void tls_mqtt_message_sink(const char *topic, const char *message)
         return;
     }
 
-    (void)safe_string_copy(g_mqtt_topic,   topic,   MAX_TOPIC_BUFFER_SIZE);
-    (void)safe_string_copy(g_mqtt_message, message, MAX_MESSAGE_BUFFER_SIZE);
+    ESP_InboundMsg_t item;
 
-    if (espMqttProcessTaskHandle != NULL) {
-        (void)xTaskNotifyGive(espMqttProcessTaskHandle);
+    (void)safe_string_copy(item.topic,   topic,   ESP_TASK_MAX_TOPIC_LEN);
+    (void)safe_string_copy(item.message, message, MAX_MESSAGE_BUFFER_SIZE);
+
+    if ((espInboundQueue == NULL) || (xQueueSend(espInboundQueue, &item, 0) != pdPASS)) {
+        ESP_LOG_ERROR(ESP_ERROR_INBOUND_QUEUE_FULL, NO_DATA_PRESENT, NO_CONTEXT_PRESENT);
     }
 }
 
@@ -437,22 +467,35 @@ static void espCommunicationTask(void *argument)
 /**
  * @brief ESP MQTT message processing task
  * 
- * @details This task waits for notifications from ESP_UART_RxCallback indicating
- *          that a complete MQTT message has been received and parsed. When notified,
- *          it calls ESP_ProcessMQTTMessage to handle the topic and message according
- *          to the registered handlers.
+ * @details TLS build: blocks on espInboundQueue; each received item (topic +
+ *          payload, posted by tls_mqtt_message_sink) is passed to
+ *          ESP_ProcessMQTTMessage. The global buffers are not used.
+ *          Legacy AT build: waits for a notification from ESP_UART_RxCallback,
+ *          processes g_mqtt_topic/g_mqtt_message and then resets them.
  *
  * @param argument Task parameter (unused)
  *
  * @note Priority: configMAX_PRIORITIES-5 (lower than communication tasks)
  *       Stack: 512 words for message processing operations
- *       This task blocks indefinitely until notified by the UART callback
+ *       This task blocks indefinitely until a message is queued (TLS) or
+ *       notified by the UART callback (legacy)
  *
  * @warning The task processes messages in the order they are received.
  *          Processing should be efficient to avoid message loss.
  */
 static void espMqttProcessTask(void *argument)
 {
+#if defined(TLS_MQTT_INTEGRATION)
+    static ESP_InboundMsg_t item;   /* static: single consumer, keeps task stack small */
+
+    for (;;)
+    {
+        if (xQueueReceive(espInboundQueue, &item, portMAX_DELAY) == pdPASS)
+        {
+            ESP_ProcessMQTTMessage(item.topic, item.message);
+        }
+    }
+#else
     for (;;)
     {
         /* Wait for notification from ESP_UART_RxCallback */
@@ -464,6 +507,7 @@ static void espMqttProcessTask(void *argument)
         /* Clear message buffers after processing */
         ResetMessageBuffer();
     }
+#endif
 }
 
 /**
@@ -538,6 +582,15 @@ static void PeriodicMainTask(void *argument)
         .enabled = true
     };
     PERIODIC_TASK_Register(&comm_config);
+
+    /* Register vend request timeout check (enable / selection / guard) */
+    periodic_task_config_t vendreq_config = {
+        .module_id = PERIODIC_MODULE_VEND_REQ,
+        .callback = VendReq_PeriodicCallback,
+        .period_ms = VENDREQ_TICK_PERIOD_MS,
+        .enabled = true
+    };
+    PERIODIC_TASK_Register(&vendreq_config);
 
     /* Main task loop */
     for (;;) {

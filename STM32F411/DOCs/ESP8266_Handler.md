@@ -174,7 +174,7 @@ typedef struct {
 | `ESP_WaitForCredentials()` | Block until new WiFi credentials are received via HTTP |
 | `ESP_StartUARTReceive()` | Arm the first UART RX interrupt after config is set |
 | `PingREQ()` | Build and send a raw MQTT PINGREQ packet |
-| `ResetMessageBuffer()` | Clear vend request state and global MQTT message buffers |
+| `ResetMessageBuffer()` | Clear global MQTT message buffers |
 | `ESP_UART_RxCallback(huart)` | Called from `HAL_UART_RxCpltCallback`; accumulates bytes and detects complete MQTT packets |
 | `ESP_ProcessMQTTMessage(topic, message)` | Match topic and dispatch to registered keyword handler; called by `espMqttProcessTask` |
 | `SaveWiFiConfig(ssid, password)` | Write SSID + password strings to Flash at `0x08010000` |
@@ -193,7 +193,7 @@ Incoming messages on `ESP_MQTT_TOPIC_MAIN_SUBSCRIBE` are scanned for these keywo
 
 | Keyword | Handler | Action |
 |---------|---------|--------|
-| `"ACTIVATION:"` | `handle_vend_request_topic()` | Parse item ID and price, set vend approval state via `SetVendReq_State()` |
+| `"ACTIVATION:"` | `handle_vend_request_topic()` | Parse `ACTIVATION:<amount>:<session_id>` into locals and hand to `VendReq_TryAccept()` (see DOCs/Design_Vend_Request_Control.md) |
 | `"ping"` | `handle_ping_topic()` | Publish a status/pong response |
 
 Unknown keywords are ignored (no error logged — by design, to tolerate future server additions).
@@ -207,7 +207,7 @@ The ESP8266 is configured for transparent TCP passthrough. Received bytes are ac
 3. Once `payload_ready` flag is set, `xTaskNotifyFromISR(espMqttProcessTaskHandle)` is called.
 4. `espMqttProcessTask` calls `ESP_ProcessMQTTMessage()` with `g_mqtt_topic[]` and `g_mqtt_message[]`.
 
-Global buffers: `g_mqtt_topic[MAX_TOPIC_BUFFER_SIZE]`, `g_mqtt_message[MAX_MESSAGE_BUFFER_SIZE]`, `g_session_id[MAX_SESSION_ID_SIZE]`.
+Global buffers: `g_mqtt_topic[MAX_TOPIC_BUFFER_SIZE]`, `g_mqtt_message[MAX_MESSAGE_BUFFER_SIZE]`.
 
 ---
 

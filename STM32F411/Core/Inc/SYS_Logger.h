@@ -60,6 +60,10 @@ typedef enum {
     ESP_SERVER_ERROR_LOSE_CONNECTION = 0x0E,        /* MQTT server disconnected unexpectedly */
     ESP_INTERNAL_COMM_ERROR = 0x0F,        /* Internal communication error with ESP8266 */
     ESP_ERROR_UART_NOT_CONFIGURED = 0x10, /* UART handle not configured in ESP config */
+    SRV_REPLY_ERROR_BAD_ARGS = 0x11,      /* SRV_Reply: invalid reply id or NULL format */
+    SRV_REPLY_ERROR_TRUNCATED = 0x12,     /* SRV_Reply: payload formatting failed or truncated, not sent */
+    SRV_REPLY_ERROR_QUEUE_FULL = 0x13,    /* SRV_Reply: ESP publish queue full, reply dropped */
+    ESP_ERROR_INBOUND_QUEUE_FULL = 0x14,  /* ESP: inbound MQTT message queue full or missing, message dropped */
     MAX_ERROR_CODE_NUMBER
  }Error_code_t;
 /******************************************************************************

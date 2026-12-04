@@ -89,8 +89,7 @@ Post-build configuration: `mdb_uart` (`UART_HandleTypeDef*`) and `bus_timeout` (
 | `MDB_ReceiveCommand` | `void MDB_ReceiveCommand(uint16_t word)` | Called by `mdbRxTask`; drives the receive state machine; triggers `xTaskNotify(mdbCMDProcessTask)` when a complete command is framed |
 | `MDB_HandleCommand` | `void MDB_HandleCommand(uint8_t cmd_index)` | Called by `mdbCMDProcessTask`; dispatches to the correct command handler |
 | `MDB_SendResponseWithModeBit` | `void MDB_SendResponseWithModeBit(...)` | Builds and sends a response frame with the MDB mode bit set |
-| `SetVendReq_State` | `void SetVendReq_State(vend_req_state_t)` | Set current vend request state (called from MQTT keyword handler) |
-| `GetVendReq_State` | `vend_req_state_t GetVendReq_State(void)` | Read current vend request state |
+| `VendReq_TryStartSession` / `VendReq_ConsumeCancel` / `VendReq_OnVendRequest` / `VendReq_OnSessionComplete` | see `VendReq_Manager.h` | Hooks into the server vend-request layer, called from POLL (0x013B) and the 0x0076 vend / session handler |
 | `mdbRing_init` | `void mdbRing_init(mdb_ring_t*)` | Initialise ring buffer |
 | `mdbRing_push` | `bool mdbRing_push(mdb_ring_t*, uint16_t)` | ISR-safe push; returns false if full |
 | `mdbRing_pop` | `bool mdbRing_pop(mdb_ring_t*, uint16_t*)` | Task-safe pop; returns false if empty |
@@ -106,13 +105,13 @@ Each handler corresponds to a specific MDB command opcode received on the bus.
 | Handler | Opcode | Description |
 |---------|--------|-------------|
 | `handle_cmd_0x01E7` | 0x01E7 | RESET — resets cashless device state |
-| `handle_cmd_0x013B` | 0x013B | Setup / status poll |
-| `handle_cmd_0x01D5` | 0x01D5 | Heartbeat / health check |
-| `handle_cmd_0x0074` | 0x0074 | Identity / device info request |
-| `handle_cmd_0x0077` | 0x0077 | Multi-part command |
-| `handle_cmd_0x0075` | 0x0075 | Vend request processing |
-| `handle_cmd_0x0076` | 0x0076 | Session command |
-| `handle_cmd_0x01D7` | 0x01D7 | Extended command |
+| `handle_cmd_0x013B` | 0x013B | POLL — session start / cancel hooks into the vend-request layer |
+| `handle_cmd_0x01D5` | 0x01D5 | Reader enable |
+| `handle_cmd_0x0074` | 0x0074 | Device ID exchange |
+| `handle_cmd_0x0077` | 0x0077 | Setup (configuration / min-max prices; sub-commands, see code) |
+| `handle_cmd_0x0075` | 0x0075 | Revalue limit |
+| `handle_cmd_0x0076` | 0x0076 | Vend / session — sub-commands 0x01FF vend request, 0x017F vend success, 0x00BF session complete |
+| `handle_cmd_0x01D7` | 0x01D7 | Enable (plain ACK, see code) |
 
 Response data for each command is looked up from `VMC_CMDs[]` via the `CMD_Data` enum index. See [VMC_Config.md](VMC_Config.md).
 
@@ -145,10 +144,13 @@ mdbCMDProcessTask unblocks
 
 ## Vend Request Lifecycle
 
-1. MQTT message arrives with keyword `ACTIVATION:` → `handle_vend_request_topic()` calls `SetVendReq_State(VEND_REQ_APPROVED)` or `VEND_REQ_DENIED`.
-2. `handle_cmd_0x0075` checks `GetVendReq_State()` to build the correct MDB vend-approve / vend-deny response.
-3. Outcome is stored in `Vending_Item_Data.Vend_Item_State` (`VEND_ITEM_SUCCESS` / `VEND_ITEM_FAILURE`).
-4. Result is published back via `ESP_RequestPublish()`.
+1. MQTT message `ACTIVATION:<amount>:<session_id>` → `handle_vend_request_topic()` parses it into locals and calls `VendReq_TryAccept()` (busy → `ACTIVATION_REJECTED:BUSY:<sid>`, parse failure → `ACTIVATION_REJECTED:INVALID:<sid>`).
+2. On the first POLL (0x013B) while the cashless state is `STATE_ENABLED`, `VendReq_TryStartSession()` starts the session and sends `ACTIVATION_ACK:<sid>`.
+3. The vend request sub-command (0x01FF of `handle_cmd_0x0076`) compares price to balance and moves to `STATE_APPROVE_VEND_REQ` or `STATE_DENY_VEND_REQ`; outcome is stored in `Vending_Item_Data.Vend_Item_State` (`VEND_ITEM_SUCCESS` / `VEND_ITEM_FAILURE`).
+4. After vend success or selection timeout, POLL in `STATE_SESSION_IDLE` consumes the cancel (`VendReq_ConsumeCancel`) and the request layer sends `ORDER_SUMMARY:<item>:<price>:<SUCCESS|FAILURE|TIMEOUT>:<sid>` and `STATUS:READY:<sid>`. If the machine is not enabled in time: `ACTIVATION_FAILED:NOT_ENABLED:<sid>`.
+5. Timeouts (checked every 100 ms in `PeriodicMainTask`): `VEND_ENABLE_TIMEOUT_SEC` 30, `VEND_SELECT_TIMEOUT_SEC` 60, `VEND_GUARD_TIMEOUT_SEC` 300. All replies go through `SRV_Reply()` (per-reply `SRV_REPLY_EN_*` switches, master `SRV_REPLY_ENABLE_ALL` in `Server_Reply.h`).
+
+See DOCs/Design_Vend_Request_Control.md
 
 ---
 

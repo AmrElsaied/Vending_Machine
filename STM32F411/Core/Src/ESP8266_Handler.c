@@ -24,6 +24,8 @@
 #include "LED_Controller.h"
 #include "SYS_Logger.h"
 #include "system_tasks.h"
+#include "Server_Reply.h"
+#include "VendReq_Manager.h"
 #include <stdlib.h>
 /******************************************************************************
  *                             Module Config                                  *
@@ -96,6 +98,7 @@ static bool FLASH_IsErased(uint32_t addr, uint32_t size);
 static void LoadWiFiConfig(char* ssid, char* password);
 static void clear_wifi_credentials(void);
 static bool ESP_ParseActivationMessage(const char *message, uint16_t *amount, char *session_id, size_t session_id_size);
+static void ESP_RejectInvalidActivation(const char *message);
 static void handle_mainSubscribeTopic(const char *message);
 
 /******************************************************************************
@@ -108,7 +111,6 @@ static uint16_t current_mqtt_msg_id = 0;
 
 char g_mqtt_topic[MAX_TOPIC_BUFFER_SIZE];
 char g_mqtt_message[MAX_MESSAGE_BUFFER_SIZE];
-char g_session_id[MAX_SESSION_ID_SIZE];
 
 uint8_t esp_rx_byte;
 static volatile uint16_t esp_rx_head = 0;
@@ -117,7 +119,6 @@ static volatile uint16_t esp_uart_rx_index = 0;
 
 static char esp_response_buffer[ESP_RESPONSE_BUFFER_SIZE];
 ESP_Status_t esp_current_status = ESP_STATUS_UNINITIALIZED;
-vend_req_state_t esp_vend_current_state = VEND_REQ_STATE_IDLE;
 
 ESP_Config_t esp_config = {
 		.wifi_ssid = ESP_DEFAULT_SSID,
@@ -1189,25 +1190,57 @@ void ResetMessageBuffer(void) {
 static void handle_vend_request_topic(const char* message)
 {    
 	uint16_t vend_amount = 0;
+	char session_id[MAX_SESSION_ID_SIZE];
 
 	ESP_RX_LOG("[RX] ACTIVATION matched, payload \"%s\"\r\n", message);
 
-	/* Parse the activation message: amount and session ID */
-    if (!ESP_ParseActivationMessage(message, &vend_amount, g_session_id, sizeof(g_session_id))) {
+	/* Parse into locals first: a rejected or invalid message must never touch
+	 * the active request (design §10 rule 4) */
+    if (!ESP_ParseActivationMessage(message, &vend_amount, session_id, sizeof(session_id))) {
         ESP_RX_LOG("[RX] PARSE FAILED -- want ACTIVATION:<amount>:<session-id>\r\n");
+        ESP_RejectInvalidActivation(message);
         return;
     }
 
 	ESP_RX_LOG("[RX] parsed OK: amount=%u session=\"%s\"\r\n",
-	           (unsigned)vend_amount, g_session_id);
-	// TODO check on the cashless state first
-	// if == ENABLE -> set the vendd request
-	// if != ENABLE -> send failure code
-	balance_setValue = vend_amount;
-	SetVendReq_State(VEND_REQ_STATE_ENABLE);
+	           (unsigned)vend_amount, session_id);
 
-	ESP_RX_LOG("[RX] vend ARMED: balance_setValue=%u, state=ENABLE\r\n",
-	           (unsigned)balance_setValue);
+	/* Accepted only if no request is active; otherwise ACTIVATION_REJECTED:BUSY is sent */
+	if (VendReq_TryAccept(vend_amount, session_id)) {
+		ESP_RX_LOG("[RX] vend ARMED: amount=%u\r\n", (unsigned)vend_amount);
+	} else {
+		ESP_RX_LOG("[RX] vend REJECTED: busy\r\n");
+	}
+}
+
+/**
+ * @brief Reply ACTIVATION_REJECTED:INVALID:<sid> for an ACTIVATION message that failed to parse
+ * @param message The full message payload
+ * @note  The sid is the text after the last ':' following "ACTIVATION:". If there
+ *        is no second ':' or the sid is empty / too long, nothing is sent (a reply
+ *        without a session id is not allowed, design D12).
+ */
+static void ESP_RejectInvalidActivation(const char *message)
+{
+	const char *keyword = strstr(message, "ACTIVATION:");
+	if (keyword == NULL) {
+		return;
+	}
+
+	const char *last_colon = strrchr(keyword + strlen("ACTIVATION:"), ':');
+	if (last_colon == NULL) {
+		ESP_RX_LOG("[RX] invalid ACTIVATION without session id, no reply\r\n");
+		return;
+	}
+
+	const char *sid = last_colon + 1;
+	size_t sid_len = strlen(sid);
+	if ((sid_len == 0U) || (sid_len >= MAX_SESSION_ID_SIZE)) {
+		ESP_RX_LOG("[RX] invalid ACTIVATION with unusable session id, no reply\r\n");
+		return;
+	}
+
+	(void)SRV_Reply(SRV_REPLY_ACTIVATION_REJECTED, "ACTIVATION_REJECTED:INVALID:%s", sid);
 }
 static void handle_mainSubscribeTopic(const char *message)
 {
@@ -1247,7 +1280,7 @@ static void handle_mainSubscribeTopic(const char *message)
 static void handle_ping_topic(const char* message)
 {
     /* Always respond to ping with pong */
-    ESP_RequestPublish(topic_handlers[ESP_TOPIC_MAIN_PUBLISH].topic_pattern, "ALIVE", 1);
+    SRV_Reply(SRV_REPLY_ALIVE, "ALIVE");
 }
 
 /**
@@ -1257,7 +1290,7 @@ static void handle_ping_topic(const char* message)
 static void handle_unknown_topic(const char* message)
 {    
     /* Optionally log to a debug topic */
-    ESP_RequestPublish(topic_handlers[ESP_TOPIC_MAIN_PUBLISH].topic_pattern, "unknownTopic", 1);
+    SRV_Reply(SRV_REPLY_UNKNOWN, "unknownTopic");
 }
 
 /**
@@ -1267,7 +1300,7 @@ static void handle_unknown_topic(const char* message)
 static void handle_unknown_keyword(const char* message)
 {    
     /* Optionally log to a debug topic */
-    ESP_RequestPublish(topic_handlers[ESP_TOPIC_MAIN_PUBLISH].topic_pattern, "unknownTopic", 1);
+    SRV_Reply(SRV_REPLY_UNKNOWN, "unknownTopic");
 }
 /**
  * @brief Parse activation message in format "ACTIVATION:<amount>:<session_id>"

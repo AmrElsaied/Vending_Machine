@@ -267,7 +267,6 @@ extern volatile bool payload_ready;
 
 extern char g_mqtt_topic[MAX_TOPIC_BUFFER_SIZE];
 extern char g_mqtt_message[MAX_MESSAGE_BUFFER_SIZE];
-extern char g_session_id[MAX_SESSION_ID_SIZE];
 extern esp_buffer_state esp_buffer_current_state;
 extern TaskHandle_t espMqttProcessTaskHandle;
 extern const mqtt_topic_entry_t topic_handlers[];

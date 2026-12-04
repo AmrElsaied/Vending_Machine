@@ -98,7 +98,7 @@ espMqttProcessTask
   │     ├─ Match topic against topic_handlers[] table
   │     └─ Match keyword prefix in message against SubscribeMainTopicKeywordHandlers[]
   │           ├─ "ACTIVATION:" → handle_vend_request_topic()
-  │           │     └─ SetVendReq_State(VEND_REQ_APPROVED / VEND_REQ_DENIED)
+  │           │     └─ VendReq_TryAccept(amount, session_id)  (or ACTIVATION_REJECTED:BUSY/INVALID)
   │           └─ "ping"       → handle_ping_topic()
   │                 └─ ESP_RequestPublish(publish_topic, pong_message, qos)
   └─ Clear g_mqtt_topic[] and g_mqtt_message[]
@@ -143,22 +143,25 @@ Shows how a remote vend command translates into a physical cashless payment appr
 ESP_UART_RxCallback (accumulates packet)
   └─► espMqttProcessTask
         └─► handle_vend_request_topic()
-              ├─ Parse Vend_Amount, session_id
-              ├─ Store in Vending_Item_Data (MDB_Handler.c globals)
-              └─ SetVendReq_State(VEND_REQ_APPROVED)
+              ├─ Parse Vend_Amount, session_id into locals
+              └─ VendReq_TryAccept()   (see DOCs/Design_Vend_Request_Control.md)
 
-[MDB Peripheral sends vend request command 0x0075]
+[MDB POLL 0x013B while cashless state is STATE_ENABLED]
+  └─► handle_cmd_0x013B()
+        └─ VendReq_TryStartSession()  → sends ACTIVATION_ACK:<sid>
+
+[MDB Peripheral sends vend request, sub-command 0x01FF of 0x0076]
   └─► mdbRxTask → mdbCMDProcessTask
-        └─► handle_cmd_0x0075()
-              ├─ GetVendReq_State() == VEND_REQ_APPROVED
-              ├─ Build approve-vend response with item price
+        └─► handle_cmd_0x0076()
+              ├─ Compare item price with balance
+              ├─ STATE_APPROVE_VEND_REQ or STATE_DENY_VEND_REQ
               └─ MDB_SendResponseWithModeBit()   → [MDB Peripheral]
 
 [MDB Peripheral completes vend / reports outcome]
   └─► handle_cmd_0x0076() (session end)
         ├─ Read Vending_Item_Data.Vend_Item_State
-        └─ ESP_RequestPublish("vmc-publish/84c4def7-87ec-4f7c-9ea0-dda68adeb977",
-                              "VEND_SUCCESS / VEND_FAIL + details", 0)
+        └─ VendReq layer → SRV_Reply(): "ORDER_SUMMARY:<item>:<price>:<SUCCESS|FAILURE|TIMEOUT>:<sid>"
+           then "STATUS:READY:<sid>"  → ESP_RequestPublish("vmc-publish/84c4def7-87ec-4f7c-9ea0-dda68adeb977")
               └─► [Server receives result]
 ```
 

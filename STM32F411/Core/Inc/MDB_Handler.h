@@ -128,11 +128,6 @@ typedef struct {
     uint32_t bus_timeout;                  /* MDB bus timeout in milliseconds */
 } MDB_Config_t;
 
-typedef enum {
-    VEND_REQ_STATE_IDLE = 0,
-    VEND_REQ_STATE_ENABLE,
-    VEND_REQ_STATE_DISABLE
-} vend_req_state_t;
 /******************************************************************************
  *                     Global Variables (extern)                              *
  ******************************************************************************/
@@ -140,8 +135,7 @@ typedef enum {
 extern MDB_Config_t mdb_config;                         /* MDB configuration structure */
 extern MDB_StateManager_t MDB_StateManager;             /* State manager for MDB protocol */
 extern MDB_BusManager_t MDB_BusManager;                 /* Bus manager for MDB protocol */
-extern vend_req_state_t vend_request_current_state;     /* Current vend request state */
-extern uint16_t balance_setValue;                         /* Balance set value */
+extern Vending_Item_Data_t Vending_Item_Data;           /* Item data of the current session (read by VendReq_Manager) */
 /******************************************************************************
  *                              Public API                                    *
  ******************************************************************************/
@@ -355,17 +349,10 @@ void MDB_UART_RxCallback(UART_HandleTypeDef *huart);
 void MDB_StartUARTReceive(void);
 
 /**
- * @brief Get the current vend request state
- * @return Current vend request state
+ * @brief Get the current cashless device state
+ * @return Current cashless state
  */
-vend_req_state_t GetVendReq_State(void);
-
-
-/**
- * @brief Set the current vend request state
- * @param state New vend request state
- */
-void SetVendReq_State(vend_req_state_t state);
+Peripheral_State_t MDB_GetCashlessState(void);
 
 #endif /* MDB_HANDLER_H_ */
 

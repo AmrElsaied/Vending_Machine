@@ -39,6 +39,7 @@ typedef enum {
     PERIODIC_MODULE_BUTTON,          /* Button debouncing */
     PERIODIC_MODULE_SYSTEM_MONITOR,  /* System state monitoring */
     PERIODIC_MODULE_COMMUNICATION,   /* Communication state monitoring */
+    PERIODIC_MODULE_VEND_REQ,        /* Vend request timeouts (VendReq_Manager) */
     PERIODIC_MODULE_MAX              /* Must be last */
 } periodic_module_t;
 
